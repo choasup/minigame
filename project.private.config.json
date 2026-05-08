@@ -1,0 +1,7 @@
+{
+  "description": "项目私有配置（仅本地有效，不会上传）。",
+  "projectname": "minigame-catch-coins",
+  "setting": {
+    "compileHotReLoad": true
+  }
+}
