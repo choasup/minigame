@@ -8,7 +8,7 @@
 // }
 
 import { BLOCK_TYPES } from './blocks.js'
-import { genCitizen, getPersonality } from './citizens.js'
+import { genCitizen, getPersonality, tickCitizen } from './citizens.js'
 
 const VERSION = 1
 const DEFAULT_COLS = 8
@@ -176,7 +176,10 @@ export class Town {
     let rate = 0
     for (const cz of citizens) {
       const p = getPersonality(cz.personalityId)
-      rate += 0.5 * p.bonus * (1 + bonus)
+      // 等级加成：每级 +5%；心情加成：mood/100 系数 [0.5, 1.5]
+      const lvlBoost = 1 + (cz.level - 1) * 0.05
+      const moodBoost = 0.5 + (cz.mood / 100)        // mood=100 → 1.5x；mood=0 → 0.5x
+      rate += 0.5 * p.bonus * lvlBoost * moodBoost * (1 + bonus)
     }
     return rate
   }
@@ -189,10 +192,17 @@ export class Town {
     const capped = Math.min(dtSec, OFFLINE_CAP)
     const earned = capped * this.earnRate(now)
     this.coins += earned
+
+    // 每位居民：经验 + 心情自然回落
+    let totalLevelUps = 0
+    for (const cz of this.citizenList()) {
+      const r = tickCitizen(cz, capped)
+      totalLevelUps += r.leveledUp
+    }
+
     this.lastSeenAt = now
-    // 更新天数（每 60 秒一天，做演示）
     this.day = Math.max(1, Math.floor((now - this._epoch()) / 60000) + 1)
-    return earned
+    return { earned, levelUps: totalLevelUps }
   }
 
   _epoch() {

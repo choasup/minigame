@@ -15,9 +15,10 @@ globalThis.wx = {
 }
 
 const { Town } = await import('../src/town.js')
-const { genCitizen, getPersonality } = await import('../src/citizens.js')
+const { genCitizen, getPersonality, tickCitizen, greetCitizen, xpToNextLevel } = await import('../src/citizens.js')
 const { dailyQuote, randomQuote } = await import('../src/dialog.js')
 const { BLOCK_TYPES } = await import('../src/blocks.js')
+const { ensureTask, bumpMetric, claimTask, pickDailyTask } = await import('../src/tasks.js')
 
 let pass = 0, fail = 0
 function assert(cond, msg) {
@@ -82,6 +83,52 @@ const ids = Object.keys(BLOCK_TYPES)
 assert(ids.length === 6, '6 种方块: ' + ids.join(','))
 const housing = ids.filter(i => BLOCK_TYPES[i].isHouse)
 assert(housing.length === 1 && housing[0] === 'HOUSE', '只有 HOUSE 是房屋')
+
+console.log('--- Mood / XP / Greet ---')
+const moody = genCitizen('moody-1')
+assert(moody.mood === 80, '初始心情 80')
+assert(moody.level === 1, '初始等级 1')
+const initXp = xpToNextLevel(1)
+assert(initXp === 50, 'L1->2 需要 50 xp')
+const r1 = tickCitizen(moody, 60)  // 60 秒 → 60 xp（普通性格）or 更多
+assert(moody.xp >= 0, '应有 xp 累积或升级（实际 xp=' + moody.xp + ', lv=' + moody.level + ')')
+assert(moody.level >= 2, 'Lv 应该至少升到 2')
+const moodBefore = moody.mood
+const g1 = greetCitizen(moody, 1000)
+assert(g1.ok, '可以打招呼')
+assert(moody.mood > moodBefore, '心情提升')
+const g2 = greetCitizen(moody, 1500)
+assert(!g2.ok, '冷却期内打招呼失败')
+const g3 = greetCitizen(moody, 1000 + 31000)
+assert(g3.ok, '冷却结束后可再打招呼')
+
+console.log('--- Earn rate scales with mood/level ---')
+const town2 = new Town()
+town2.bootstrap()
+const v0 = town2.earnRate()
+const founder = town2.citizenList()[0]
+founder.mood = 100; founder.level = 5
+const v1 = town2.earnRate()
+assert(v1 > v0, `心情/等级提升后产出更高（${v0.toFixed(2)} → ${v1.toFixed(2)}）`)
+
+console.log('--- Tasks ---')
+const holder = {}
+const task = ensureTask(holder, 1)
+assert(task && task.goal > 0, '生成任务: ' + task.text)
+const taskAgain = ensureTask(holder, 1)
+assert(taskAgain === task, '同一日返回同一任务')
+const taskNextDay = ensureTask(holder, 2)
+assert(taskNextDay !== task, '换日刷新任务')
+
+const tk = pickDailyTask(42)
+tk.metric = 'placeTree'; tk.goal = 2
+assert(bumpMetric(tk, 'placeHouse', 1) === false, '不匹配 metric 不计数')
+assert(bumpMetric(tk, 'placeTree', 1) === false, '差 1 还没完成')
+const done = bumpMetric(tk, 'placeTree', 1)
+assert(done === true, '达成目标返回 true')
+const reward = claimTask(tk)
+assert(reward > 0, '可以领取奖励 +' + reward)
+assert(claimTask(tk) === 0, '不能重复领取')
 
 console.log('--- Serialize roundtrip ---')
 const json = JSON.stringify(town.toJSON())

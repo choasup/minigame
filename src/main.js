@@ -5,9 +5,11 @@
 import { screen, pointInRect, saveState, loadState, now as nowMs } from './utils.js'
 import { drawText, drawPanel, drawButton, roundRect } from './ui.js'
 import { BLOCK_TYPES, drawGrass, drawBlock } from './blocks.js'
-import { drawAvatar, drawCitizenSprite, updateCitizenWalk } from './citizens.js'
+import { drawAvatar, drawCitizenSprite, updateCitizenWalk, greetCitizen, xpToNextLevel } from './citizens.js'
 import { dailyQuote, randomQuote } from './dialog.js'
 import { Town, dayPhase, isNightTime } from './town.js'
+import * as Particles from './particles.js'
+import { ensureTask, bumpMetric, claimTask } from './tasks.js'
 
 // ====== 主体状态 ======
 const game = {
@@ -43,16 +45,24 @@ function boot() {
 
   // 加载存档或初始化（空存档时也走 bootstrap）
   const saved = loadState()
-  let t = saved ? Town.fromJSON(saved) : new Town()
+  // 兼容老格式：旧版本直接存的是 town.toJSON()
+  const townData = saved && saved.town ? saved.town : saved
+  let t = townData ? Town.fromJSON(townData) : new Town()
   if (t.citizenList().length === 0) t.bootstrap()
   game.town = t
+
+  // 任务（每个游戏日刷新；每个游戏日 = 60s）
+  game.taskHolder = (saved && saved.taskHolder) ? saved.taskHolder : {}
+  ensureTask(game.taskHolder, currentDaySeed())
+  game.task = game.taskHolder.task
 
   // 计算网格几何
   layout()
 
   // 初次 tick：算离线收益
-  const earned = game.town.tick()
-  if (earned > 1) showToast(`欢迎回来！离线收益 +${earned.toFixed(0)} ¥`, 4)
+  const r = game.town.tick()
+  if (r.earned > 1) showToast(`欢迎回来！离线收益 +${r.earned.toFixed(0)} ¥`, 4)
+  if (r.levelUps > 0) showToast(`居民升级 ×${r.levelUps}！`, 3)
 
   // 输入
   wx.onTouchStart(onTouchStart)
@@ -65,8 +75,17 @@ function boot() {
   requestAnimationFrame(loop)
 
   // 周期保存 + 切后台时存
-  setInterval(() => saveState(game.town.toJSON()), 5000)
-  if (wx.onHide) wx.onHide(() => saveState(game.town.toJSON()))
+  setInterval(persist, 5000)
+  if (wx.onHide) wx.onHide(persist)
+}
+
+function persist() {
+  saveState({ town: game.town.toJSON(), taskHolder: game.taskHolder })
+}
+
+function currentDaySeed() {
+  // 每 60 秒一日
+  return Math.floor(Date.now() / 60000)
 }
 
 function layout() {
@@ -110,6 +129,19 @@ function handleTap(x, y) {
     return
   }
 
+  // 任务领取按钮
+  if (game._taskClaimBtn && pointInRect(x, y, game._taskClaimBtn)) {
+    const reward = claimTask(game.task)
+    if (reward > 0) {
+      game.town.coins += reward
+      Particles.spawn(x, y, { count: 18, color: '#5cff8e', speed: 120, spread: Math.PI * 1.4, life: 0.7 })
+      Particles.spawnText(x, y - 14, `+${reward} ¥`, '#5cff8e')
+      showToast(`任务奖励 +${reward} ¥`, 2)
+      persist()
+    }
+    return
+  }
+
   // 顶部 HUD 区不拦截
 
   // 底部按钮
@@ -136,8 +168,10 @@ function handleTap(x, y) {
   if (game.mode === 'demolish') {
     const cur = game.town.cell(c, r)
     if (cur) {
+      const cellPx = cellCenterPx(c, r)
       game.town.remove(c, r)
-      saveState(game.town.toJSON())
+      Particles.spawn(cellPx.x, cellPx.y, { count: 12, color: '#999', speed: 90, spread: Math.PI * 2, life: 0.5 })
+      persist()
       showToast('已拆除', 1)
     }
     return
@@ -149,8 +183,19 @@ function handleTap(x, y) {
       showToast(res.reason || '无法放置', 1.5)
       return
     }
-    saveState(game.town.toJSON())
-    if (res.citizen) showToast(`欢迎新居民「${res.citizen.name}」！`, 3)
+    persist()
+    const cellPx = cellCenterPx(c, r)
+    Particles.spawn(cellPx.x, cellPx.y, { count: 14, color: '#ffd54a', speed: 100, spread: Math.PI * 2, life: 0.55 })
+
+    // 任务计数
+    if (game.selectedBlock === 'TREE') bumpMetric(game.task, 'placeTree', 1)
+    else if (game.selectedBlock === 'HOUSE') bumpMetric(game.task, 'placeHouse', 1)
+    else bumpMetric(game.task, 'placeDecor', 1)
+
+    if (res.citizen) {
+      showToast(`欢迎新居民「${res.citizen.name}」！`, 3)
+      Particles.spawnText(cellPx.x, cellPx.y - 24, '新居民！', '#5cff8e')
+    }
     return
   }
 
@@ -196,17 +241,36 @@ function handleModalTap(x, y) {
         // 普通 shop：购买进库存
         game.town.coins -= def.cost
         game.town.inventory[it.id] = (game.town.inventory[it.id] || 0) + 1
-        saveState(game.town.toJSON())
+        persist()
         showToast(`已购买 ${def.name} ×1，到「建造」里使用`, 2)
         return
       }
     }
   } else if (game.modal === 'citizen') {
-    // 点击换台词
+    const cz = game.town.citizens[game.modalData?.id]
+    if (!cz) { closeModal(); return }
+    // 聊聊：仅刷新台词气泡，不影响心情
     const refresh = currentCitizenRefreshBtn()
     if (refresh && pointInRect(x, y, refresh)) {
-      const cz = game.town.citizens[game.modalData.id]
-      if (cz) addBubble(cz, randomQuote(cz))
+      addBubble(cz, randomQuote(cz))
+      return
+    }
+    // 打招呼：补心情 + 给金币 + 撒粒子（30s 冷却）
+    const greet = currentCitizenGreetBtn()
+    if (greet && pointInRect(x, y, greet)) {
+      const r = greetCitizen(cz, nowMs())
+      if (!r.ok) {
+        showToast('TA 还没准备好聊呢，30 秒后再来~', 2)
+        return
+      }
+      const reward = 5 + cz.level
+      game.town.coins += reward
+      bumpMetric(game.task, 'greet', 1)
+      // 在头像位置撒粒子（取头像中心约位置）
+      Particles.spawn(x, y, { count: 16, color: '#ff7ab6', speed: 110, spread: Math.PI * 1.6, life: 0.6 })
+      Particles.spawnText(x, y - 14, `+${reward} ¥`, '#ffd54a')
+      addBubble(cz, randomQuote(cz))
+      persist()
       return
     }
   }
@@ -224,19 +288,42 @@ function screenToCell(x, y) {
   return { c, r }
 }
 
+function cellCenterPx(c, r) {
+  const g = game.grid
+  return { x: g.x + c * g.cellSize + g.cellSize / 2, y: g.y + r * g.cellSize + g.cellSize / 2 }
+}
+
 // ====== 主循环 ======
 function loop(t) {
   const dt = Math.min(0.05, (t - game.lastT) / 1000)
   game.lastT = t
   game.time += dt
 
-  // 收益 tick（每帧）
-  game.town.tick()
+  // 收益 tick（每帧）。捕获经过本帧的总收益供任务系统计数 + 升级特效
+  const beforeCoins = game.town.coins
+  const r = game.town.tick()
+  const earnedThisFrame = game.town.coins - beforeCoins
+  if (earnedThisFrame > 0) {
+    bumpMetric(game.task, 'earnedCoins', earnedThisFrame)
+  }
+  if (r.levelUps > 0) {
+    // 在第一位刚升级的居民头顶弹粒子（简化：随便挑一位）
+    const cz = game.town.citizenList().find(c => c.level >= 2)
+    if (cz && cz._walk) {
+      const g = game.grid
+      const px = g.x + cz._walk.cx * g.cellSize
+      const py = g.y + cz._walk.cy * g.cellSize - g.cellSize * 0.6
+      Particles.spawn(px, py, { count: 18, color: '#ffd54a', speed: 110, spread: Math.PI * 1.6, life: 0.8 })
+      Particles.spawnText(px, py - 14, 'LEVEL UP!', '#ffd54a')
+    }
+  }
 
-  // 居民走动
+  // 居民走动 + 任务进度
   for (const cz of game.town.citizenList()) {
     updateCitizenWalk(cz, dt, game.town, game.time)
   }
+
+  Particles.update(dt)
 
   // 清理过期 toast / 气泡
   const ts = nowMs()
@@ -254,7 +341,9 @@ function draw() {
   drawGrid(ctx)
   drawBlocksAndCitizens(ctx)
   drawNightOverlay(ctx)
+  Particles.draw(ctx)
   drawHUD(ctx)
+  drawTaskWidget(ctx)
   drawActionBar(ctx)
   drawBubbles(ctx)
   drawIntroTip(ctx)
@@ -372,6 +461,7 @@ function drawBlocksAndCitizens(ctx) {
       const sx = g.x + w.cx * g.cellSize - g.cellSize * 0.25
       const sy = g.y + w.cy * g.cellSize - g.cellSize * 0.55
       drawCitizenSprite(ctx, cz, sx, sy, g.cellSize / 16, game.time)
+      drawMoodBar(ctx, cz, g.x + w.cx * g.cellSize, sy - 6)
     }
   }
 }
@@ -435,6 +525,68 @@ function drawActionBar(ctx) {
     text: '#fff',
     fontSize: 18
   })
+}
+
+function drawMoodBar(ctx, cz, cx, cy) {
+  const w = 26, h = 4
+  const x = cx - w / 2, y = cy
+  ctx.fillStyle = 'rgba(0,0,0,0.4)'
+  ctx.fillRect(x - 1, y - 1, w + 2, h + 2)
+  // 填充：颜色按心情值变化
+  const m = cz.mood / 100
+  const col = m > 0.7 ? '#5cff8e' : (m > 0.35 ? '#ffd54a' : '#ff6e6e')
+  ctx.fillStyle = col
+  ctx.fillRect(x, y, w * m, h)
+  // 等级小点
+  ctx.fillStyle = '#fff'
+  ctx.font = 'bold 9px sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'bottom'
+  ctx.fillText('Lv.' + cz.level, cx, y - 2)
+}
+
+function drawTaskWidget(ctx) {
+  // 让任务在 HUD 底下显示一个胶囊
+  const t = game.task
+  if (!t) return
+  const w = screen.width - 24
+  const h = 38
+  const x = 12
+  const y = 12 + 70 + 6
+  const radius = 14
+
+  // 背景
+  drawPanel(ctx, x, y, w, h, { fill: 'rgba(15,22,40,0.80)', radius, shadow: false })
+
+  // 进度条
+  const pct = Math.min(1, t.progress / t.goal)
+  ctx.fillStyle = 'rgba(255,213,74,0.25)'
+  roundRect(ctx, x, y, w * pct, h, radius)
+  ctx.fill()
+
+  drawText(ctx, '今日任务：' + t.text, x + 14, y + h / 2, {
+    color: '#fff', size: 13, bold: true, baseline: 'middle'
+  })
+  const right = `${t.progress | 0}/${t.goal}`
+  drawText(ctx, right, x + w - 14, y + h / 2, {
+    color: t.progress >= t.goal ? '#5cff8e' : '#ffd54a',
+    size: 13, bold: true, align: 'right', baseline: 'middle'
+  })
+
+  // 完成时显示"领取"按钮（覆盖在右侧）
+  if (t.progress >= t.goal && !t.claimed) {
+    const btn = { x: x + w - 70, y: y + 4, w: 60, h: h - 8 }
+    drawButton(ctx, btn, '领取', { fill: '#5cff8e', text: '#1b2a4a', fontSize: 13, radius: 12 })
+    game._taskClaimBtn = btn
+  } else {
+    game._taskClaimBtn = null
+  }
+
+  if (t.claimed) {
+    drawText(ctx, '已领取', x + w - 14, y + h / 2, {
+      color: 'rgba(255,255,255,0.6)', size: 13, align: 'right', baseline: 'middle'
+    })
+  }
 }
 
 function drawBubbles(ctx) {
@@ -518,6 +670,7 @@ function currentModalCloseBtn() {
 }
 function currentShopItems() { return _shopItems }
 function currentCitizenRefreshBtn() { return _citizenRefresh }
+function currentCitizenGreetBtn() { return _citizenGreet }
 
 let _shopPanel = null
 let _shopClose = null
@@ -525,6 +678,7 @@ let _shopItems = []
 let _citizenPanel = null
 let _citizenClose = null
 let _citizenRefresh = null
+let _citizenGreet = null
 
 function drawShop(ctx) {
   const ids = Object.keys(BLOCK_TYPES)
@@ -580,30 +734,65 @@ function drawCitizenDetail(ctx) {
   if (!cz) { closeModal(); return }
 
   const w = screen.width - 60
-  const h = 320
+  const h = 380
   const x = 30
   const y = (screen.height - h) / 2
   _citizenPanel = { x, y, w, h }
   drawPanel(ctx, x, y, w, h, { fill: 'rgba(15,22,40,0.96)', radius: 20 })
 
   // 头像
-  drawAvatar(ctx, cz, x + 70, y + 90, 100)
-  drawText(ctx, cz.name, x + 140, y + 60, { color: '#fff', size: 26, bold: true })
+  drawAvatar(ctx, cz, x + 70, y + 96, 100)
+  drawText(ctx, cz.name, x + 140, y + 56, { color: '#fff', size: 24, bold: true })
   const p = require_personality_label(cz.personalityId)
-  drawText(ctx, p, x + 140, y + 92, { color: '#ffd54a', size: 14 })
-  drawText(ctx, `Lv. ${cz.level}`, x + 140, y + 116, { color: '#fff', size: 14 })
+  drawText(ctx, p, x + 140, y + 86, { color: '#ffd54a', size: 13 })
+
+  // 等级 + xp 条
+  const lvlY = y + 108
+  drawText(ctx, `Lv. ${cz.level}`, x + 140, lvlY, { color: '#fff', size: 14, bold: true })
+  const xpW = w - 160 - 20
+  const xpNeed = xpToNextLevel(cz.level)
+  const xpPct = Math.min(1, cz.xp / xpNeed)
+  ctx.fillStyle = 'rgba(255,255,255,0.15)'
+  roundRect(ctx, x + 140, lvlY + 18, xpW, 8, 4); ctx.fill()
+  ctx.fillStyle = '#5cb8ff'
+  roundRect(ctx, x + 140, lvlY + 18, xpW * xpPct, 8, 4); ctx.fill()
+  drawText(ctx, `${(cz.xp | 0)}/${xpNeed}`, x + 140 + xpW, lvlY + 32, {
+    color: 'rgba(255,255,255,0.7)', size: 11, align: 'right'
+  })
+
+  // 心情条
+  const moodY = lvlY + 52
+  drawText(ctx, `心情 ${(cz.mood | 0)}/100`, x + 140, moodY, { color: '#fff', size: 13 })
+  const moodPct = cz.mood / 100
+  const moodCol = moodPct > 0.7 ? '#5cff8e' : (moodPct > 0.35 ? '#ffd54a' : '#ff6e6e')
+  ctx.fillStyle = 'rgba(255,255,255,0.15)'
+  roundRect(ctx, x + 140, moodY + 16, xpW, 8, 4); ctx.fill()
+  ctx.fillStyle = moodCol
+  roundRect(ctx, x + 140, moodY + 16, xpW * moodPct, 8, 4); ctx.fill()
 
   // 台词框
-  const quoteY = y + 170
+  const quoteY = y + 220
   drawPanel(ctx, x + 20, quoteY, w - 40, 80, { fill: 'rgba(255,255,255,0.06)', radius: 12, shadow: false })
-  const todayQuote = dailyQuote(cz, daySeed())
-  wrapText(ctx, '"' + todayQuote + '"', x + 32, quoteY + 18, w - 64, 22, { color: '#fff', size: 16 })
+  const todayQuote = dailyQuote(cz, currentDaySeed())
+  wrapText(ctx, '"' + todayQuote + '"', x + 32, quoteY + 18, w - 64, 22, { color: '#fff', size: 15 })
 
   // 关闭按钮
   _citizenClose = { x: x + w - 40, y: y + 12, w: 28, h: 28 }
   drawText(ctx, '✕', _citizenClose.x + 14, _citizenClose.y + 14, { color: '#fff', size: 22, align: 'center', baseline: 'middle' })
-  // 换台词按钮
-  _citizenRefresh = { x: x + w - 110, y: y + h - 44, w: 90, h: 32 }
+
+  // 操作按钮：打招呼（主） + 聊聊（次）
+  const btnY = y + h - 52
+  const btnH = 36
+  const greetW = (w - 60) * 0.6
+  const refreshW = (w - 60) * 0.4 - 12
+  _citizenGreet = { x: x + 20, y: btnY, w: greetW, h: btnH }
+  _citizenRefresh = { x: x + 20 + greetW + 12, y: btnY, w: refreshW, h: btnH }
+
+  const cdLeft = Math.max(0, 30 - Math.floor((nowMs() - cz.lastGreetedAt) / 1000))
+  const greetLabel = cdLeft > 0 ? `打招呼 (${cdLeft}s)` : '打招呼 +25心情'
+  drawButton(ctx, _citizenGreet, greetLabel, {
+    fill: cdLeft > 0 ? '#666' : '#ff7ab6', text: '#fff', fontSize: 14, radius: 12, disabled: cdLeft > 0
+  })
   drawButton(ctx, _citizenRefresh, '聊聊', { fill: '#5cb8ff', text: '#fff', fontSize: 14, radius: 12 })
 }
 
@@ -654,9 +843,6 @@ function addBubble(citizen, text, secs = 3) {
   game.bubbles = game.bubbles.filter(b => b.citizenId !== citizen.id)
   game.bubbles.push({ citizenId: citizen.id, text, until: nowMs() + secs * 1000 })
 }
-
-// 当天种子（每分钟换一次，一分钟即一天）
-function daySeed() { return Math.floor(Date.now() / 60000) }
 
 // ====== Go ======
 boot()

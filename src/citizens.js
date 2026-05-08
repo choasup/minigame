@@ -34,10 +34,48 @@ export function genCitizen(seedStr) {
     eyeStyle: rng() < 0.3 ? 'closed' : 'open',
     level: 1,
     xp: 0,
+    mood: 80,               // 心情 0~100
+    lastGreetedAt: 0,       // 上次打招呼时间（毫秒）
     bornAt: Date.now(),
-    awayUntil: 0,        // 出门到这个时间点为止
-    visiting: false      // 是否在好友镇子（占位，v0.1 不联网）
+    awayUntil: 0,
+    visiting: false
   }
+}
+
+// 升级所需 xp 曲线
+export function xpToNextLevel(level) {
+  return 30 + level * 20    // L1->2:50, L2->3:70, ...
+}
+
+// 应用经过 dtSec 秒的"被动养成"：xp 增长 + 心情自然回落到稳态 70
+// 返回 { leveledUp: number } 升了几级
+export function tickCitizen(citizen, dtSec) {
+  let leveledUp = 0
+  // xp：每秒 +1（性格"聪明"的更快）
+  const p = getPersonality(citizen.personalityId)
+  const xpRate = p.id === 'GENIUS' ? 1.5 : (p.id === 'LAZY' ? 0.6 : 1.0)
+  citizen.xp += dtSec * xpRate
+  while (citizen.xp >= xpToNextLevel(citizen.level)) {
+    citizen.xp -= xpToNextLevel(citizen.level)
+    citizen.level += 1
+    leveledUp += 1
+  }
+  // 心情：缓慢向稳态 70 回落
+  const STABLE = 70
+  const k = 0.05 * dtSec   // 每秒拉回 5%
+  citizen.mood += (STABLE - citizen.mood) * k
+  return { leveledUp }
+}
+
+// 打招呼。返回 { ok, gained } —— ok=false 时仍在冷却
+export function greetCitizen(citizen, nowMs, cooldownSec = 30) {
+  if (citizen.lastGreetedAt && nowMs - citizen.lastGreetedAt < cooldownSec * 1000) {
+    return { ok: false, gained: 0 }
+  }
+  const before = citizen.mood
+  citizen.mood = Math.min(100, citizen.mood + 25)
+  citizen.lastGreetedAt = nowMs
+  return { ok: true, gained: citizen.mood - before }
 }
 
 export function getPersonality(id) {
