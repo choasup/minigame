@@ -1,306 +1,662 @@
-import { screen, rectsOverlap, loadBestScore, saveBestScore } from './utils.js'
-import Player from './player.js'
-import Item, { TYPE_BOMB, TYPE_COIN, TYPE_GEM } from './item.js'
+// 《方块小镇 · AI 居民》主入口
+// - 全 Canvas 绘制；零图片素材
+// - 8×10 网格 + 方块放置 + 居民 + 心情币 + 本地存档
 
-const STATE_MENU = 'menu'
-const STATE_PLAY = 'play'
-const STATE_OVER = 'over'
+import { screen, pointInRect, saveState, loadState, now as nowMs } from './utils.js'
+import { drawText, drawPanel, drawButton, roundRect } from './ui.js'
+import { BLOCK_TYPES, drawGrass, drawBlock } from './blocks.js'
+import { drawAvatar, drawCitizenSprite, updateCitizenWalk } from './citizens.js'
+import { dailyQuote, randomQuote } from './dialog.js'
+import { Town, dayPhase, isNightTime } from './town.js'
 
-class Game {
-  constructor() {
-    this.canvas = wx.createCanvas()
-    this.canvas.width = screen.width
-    this.canvas.height = screen.height
-    this.ctx = this.canvas.getContext('2d')
+// ====== 主体状态 ======
+const game = {
+  canvas: null,
+  ctx: null,
+  time: 0,         // 累计运行时间（秒）
+  lastT: 0,
+  town: null,
+  // 网格在屏幕上的几何
+  grid: { x: 0, y: 0, cellSize: 0, w: 0, h: 0 },
+  // UI 模式
+  mode: 'idle',          // idle | build | demolish
+  selectedBlock: null,   // 当前选中的方块类型
+  modal: null,           // null | 'shop' | 'citizen' | 'menu'
+  modalData: null,       // 模态参数
+  toast: null,           // {text, until}
+  bubbles: [],           // 居民头顶冒泡台词 [{citizenId, text, until}]
+  // 按钮缓存
+  buttons: {},
+  // 引导
+  showIntroTip: true,
+  introTipUntil: 0
+}
 
-    this.player = new Player()
-    this.items = []
-    this.particles = []
+// ====== 启动 ======
+function boot() {
+  const canvas = wx.createCanvas()
+  canvas.width = screen.width
+  canvas.height = screen.height
+  game.canvas = canvas
+  game.ctx = canvas.getContext('2d')
+  game.ctx.imageSmoothingEnabled = false
 
-    this.state = STATE_MENU
-    this.score = 0
-    this.lives = 3
-    this.spawnTimer = 0
-    this.spawnInterval = 0.9
-    this.elapsed = 0
-    this.lastTime = 0
-    this.bestScore = loadBestScore()
-    this.startBtn = null
-    this.restartBtn = null
+  // 加载存档或初始化（空存档时也走 bootstrap）
+  const saved = loadState()
+  let t = saved ? Town.fromJSON(saved) : new Town()
+  if (t.citizenList().length === 0) t.bootstrap()
+  game.town = t
 
-    this.bindInput()
-    this.computeButtons()
-    this.loop = this.loop.bind(this)
-    requestAnimationFrame(this.loop)
+  // 计算网格几何
+  layout()
+
+  // 初次 tick：算离线收益
+  const earned = game.town.tick()
+  if (earned > 1) showToast(`欢迎回来！离线收益 +${earned.toFixed(0)} ¥`, 4)
+
+  // 输入
+  wx.onTouchStart(onTouchStart)
+  wx.onTouchMove(onTouchMove)
+  wx.onTouchEnd(onTouchEnd)
+
+  game.introTipUntil = nowMs() + 6000
+
+  game.lastT = performance.now()
+  requestAnimationFrame(loop)
+
+  // 周期保存 + 切后台时存
+  setInterval(() => saveState(game.town.toJSON()), 5000)
+  if (wx.onHide) wx.onHide(() => saveState(game.town.toJSON()))
+}
+
+function layout() {
+  const HUD_H = 90
+  const ACTION_H = 110
+  const padding = 8
+  const availW = screen.width - padding * 2
+  const availH = screen.height - HUD_H - ACTION_H - padding * 2
+  const cell = Math.floor(Math.min(availW / game.town.cols, availH / game.town.rows))
+  const w = cell * game.town.cols
+  const h = cell * game.town.rows
+  game.grid.cellSize = cell
+  game.grid.w = w
+  game.grid.h = h
+  game.grid.x = (screen.width - w) / 2
+  game.grid.y = HUD_H + (availH - h) / 2 + padding
+
+  // 底部动作栏按钮（3 个：建造 / 拆除 / 商店）
+  const btnY = screen.height - ACTION_H + 18
+  const btnH = 56
+  const gap = 12
+  const btnW = (screen.width - gap * 4) / 3
+  game.buttons.build    = { x: gap, y: btnY, w: btnW, h: btnH }
+  game.buttons.demolish = { x: gap * 2 + btnW, y: btnY, w: btnW, h: btnH }
+  game.buttons.shop     = { x: gap * 3 + btnW * 2, y: btnY, w: btnW, h: btnH }
+}
+
+// ====== 输入 ======
+function onTouchStart(e) {
+  const t = e.touches && e.touches[0]
+  if (!t) return
+  handleTap(t.clientX, t.clientY)
+}
+function onTouchMove() { /* v0.1 不支持拖拽，预留 */ }
+function onTouchEnd() {}
+
+function handleTap(x, y) {
+  // 模态优先处理
+  if (game.modal) {
+    handleModalTap(x, y)
+    return
   }
 
-  computeButtons() {
-    const w = 200, h = 60
-    this.startBtn = {
-      x: (screen.width - w) / 2,
-      y: screen.height / 2 + 40,
-      w, h
+  // 顶部 HUD 区不拦截
+
+  // 底部按钮
+  if (pointInRect(x, y, game.buttons.build)) {
+    if (game.mode === 'build') game.mode = 'idle'
+    else { game.mode = 'build'; openModal('shop_quick') }
+    return
+  }
+  if (pointInRect(x, y, game.buttons.demolish)) {
+    game.mode = game.mode === 'demolish' ? 'idle' : 'demolish'
+    showToast(game.mode === 'demolish' ? '点击方块拆除（返还 50%）' : '已退出拆除', 2)
+    return
+  }
+  if (pointInRect(x, y, game.buttons.shop)) {
+    openModal('shop')
+    return
+  }
+
+  // 网格点击
+  const cell = screenToCell(x, y)
+  if (!cell) return
+  const c = cell.c, r = cell.r
+
+  if (game.mode === 'demolish') {
+    const cur = game.town.cell(c, r)
+    if (cur) {
+      game.town.remove(c, r)
+      saveState(game.town.toJSON())
+      showToast('已拆除', 1)
     }
-    this.restartBtn = {
-      x: (screen.width - w) / 2,
-      y: screen.height / 2 + 80,
-      w, h
-    }
+    return
   }
 
-  bindInput() {
-    wx.onTouchStart((e) => this.onTouch(e))
-    wx.onTouchMove((e) => this.onTouch(e))
-  }
-
-  onTouch(e) {
-    const t = e.touches && e.touches[0]
-    if (!t) return
-    const x = t.clientX
-    const y = t.clientY
-
-    if (this.state === STATE_MENU) {
-      if (this.hitButton(this.startBtn, x, y)) this.start()
+  if (game.mode === 'build' && game.selectedBlock) {
+    const res = game.town.place(c, r, game.selectedBlock)
+    if (!res.ok) {
+      showToast(res.reason || '无法放置', 1.5)
       return
     }
-    if (this.state === STATE_OVER) {
-      if (this.hitButton(this.restartBtn, x, y)) this.start()
-      return
-    }
-    // playing
-    this.player.moveTo(x)
+    saveState(game.town.toJSON())
+    if (res.citizen) showToast(`欢迎新居民「${res.citizen.name}」！`, 3)
+    return
   }
 
-  hitButton(b, x, y) {
-    return x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h
-  }
-
-  start() {
-    this.state = STATE_PLAY
-    this.score = 0
-    this.lives = 3
-    this.items.length = 0
-    this.particles.length = 0
-    this.spawnTimer = 0
-    this.spawnInterval = 0.9
-    this.elapsed = 0
-    this.player.reset()
-  }
-
-  spawnItem() {
-    const speedScale = 1 + Math.min(1.5, this.elapsed / 30)
-    this.items.push(new Item(speedScale))
-  }
-
-  emitParticles(x, y, color, n = 10) {
-    for (let i = 0; i < n; i++) {
-      const ang = Math.random() * Math.PI * 2
-      const speed = 60 + Math.random() * 140
-      this.particles.push({
-        x, y,
-        vx: Math.cos(ang) * speed,
-        vy: Math.sin(ang) * speed,
-        life: 0.5 + Math.random() * 0.3,
-        age: 0,
-        color
-      })
+  // 普通点击：看看是不是点到了某个居民
+  const cellData = game.town.cell(c, r)
+  if (cellData && cellData.citizenId) {
+    const cz = game.town.citizens[cellData.citizenId]
+    if (cz) {
+      openModal('citizen', { id: cz.id })
     }
   }
+}
 
-  update(dt) {
-    if (this.state !== STATE_PLAY) return
+// ====== 模态 ======
+function openModal(name, data) { game.modal = name; game.modalData = data || null }
+function closeModal() {
+  // 关闭快速选块面板时，若没选中过，回到 idle，避免 UI 处于"在建造中但没选块"
+  if (game.modal === 'shop_quick' && !game.selectedBlock) game.mode = 'idle'
+  game.modal = null
+  game.modalData = null
+}
 
-    this.elapsed += dt
-    this.spawnTimer += dt
-    const interval = Math.max(0.28, this.spawnInterval - this.elapsed * 0.012)
-    while (this.spawnTimer >= interval) {
-      this.spawnTimer -= interval
-      this.spawnItem()
-    }
-
-    this.player.update()
-
-    const pb = this.player.bounds()
-    for (const it of this.items) {
-      it.update(dt)
-      if (!it.alive) continue
-      if (rectsOverlap(pb, it.bounds())) {
-        it.alive = false
-        if (it.type === TYPE_BOMB) {
-          this.lives -= 1
-          this.emitParticles(it.x, it.y, '#ff4d4d', 18)
-          if (this.lives <= 0) this.gameOver()
-        } else {
-          this.score += it.score
-          const color = it.type === TYPE_GEM ? '#5ce1ff' : '#ffd54a'
-          this.emitParticles(it.x, it.y, color, it.type === TYPE_GEM ? 16 : 10)
+function handleModalTap(x, y) {
+  // 关闭按钮
+  if (game.modal === 'citizen' || game.modal === 'shop' || game.modal === 'shop_quick') {
+    const close = currentModalCloseBtn()
+    if (close && pointInRect(x, y, close)) { closeModal(); return }
+  }
+  if (game.modal === 'shop' || game.modal === 'shop_quick') {
+    const items = currentShopItems()
+    for (const it of items) {
+      if (pointInRect(x, y, it.btn)) {
+        const def = BLOCK_TYPES[it.id]
+        if (game.town.coins < def.cost) { showToast('金币不够呢~', 1.5); return }
+        // shop_quick：直接选中并进入 build 模式
+        if (game.modal === 'shop_quick') {
+          game.selectedBlock = it.id
+          game.mode = 'build'
+          showToast(`已选中 ${def.name}，点击空地放置（${def.cost} ¥）`, 3)
+          closeModal()
+          return
         }
+        // 普通 shop：购买进库存
+        game.town.coins -= def.cost
+        game.town.inventory[it.id] = (game.town.inventory[it.id] || 0) + 1
+        saveState(game.town.toJSON())
+        showToast(`已购买 ${def.name} ×1，到「建造」里使用`, 2)
+        return
       }
     }
-    this.items = this.items.filter(i => i.alive)
-
-    for (const p of this.particles) {
-      p.age += dt
-      p.x += p.vx * dt
-      p.y += p.vy * dt
-      p.vy += 320 * dt
-    }
-    this.particles = this.particles.filter(p => p.age < p.life)
-  }
-
-  gameOver() {
-    this.state = STATE_OVER
-    if (this.score > this.bestScore) {
-      this.bestScore = this.score
-      saveBestScore(this.bestScore)
+  } else if (game.modal === 'citizen') {
+    // 点击换台词
+    const refresh = currentCitizenRefreshBtn()
+    if (refresh && pointInRect(x, y, refresh)) {
+      const cz = game.town.citizens[game.modalData.id]
+      if (cz) addBubble(cz, randomQuote(cz))
+      return
     }
   }
+  // 点击模态外层关闭
+  const panel = currentModalPanel()
+  if (panel && !pointInRect(x, y, panel)) closeModal()
+}
 
-  drawBackground(ctx) {
-    const g = ctx.createLinearGradient(0, 0, 0, screen.height)
-    g.addColorStop(0, '#1b2a4a')
-    g.addColorStop(1, '#0a1226')
-    ctx.fillStyle = g
-    ctx.fillRect(0, 0, screen.width, screen.height)
+function screenToCell(x, y) {
+  const g = game.grid
+  if (x < g.x || y < g.y || x > g.x + g.w || y > g.y + g.h) return null
+  const c = Math.floor((x - g.x) / g.cellSize)
+  const r = Math.floor((y - g.y) / g.cellSize)
+  if (c < 0 || r < 0 || c >= game.town.cols || r >= game.town.rows) return null
+  return { c, r }
+}
 
-    // simple stars (deterministic by elapsed time, slow drift)
-    ctx.fillStyle = 'rgba(255,255,255,0.7)'
-    for (let i = 0; i < 50; i++) {
+// ====== 主循环 ======
+function loop(t) {
+  const dt = Math.min(0.05, (t - game.lastT) / 1000)
+  game.lastT = t
+  game.time += dt
+
+  // 收益 tick（每帧）
+  game.town.tick()
+
+  // 居民走动
+  for (const cz of game.town.citizenList()) {
+    updateCitizenWalk(cz, dt, game.town, game.time)
+  }
+
+  // 清理过期 toast / 气泡
+  const ts = nowMs()
+  if (game.toast && ts > game.toast.until) game.toast = null
+  game.bubbles = game.bubbles.filter(b => ts < b.until)
+
+  draw()
+  requestAnimationFrame(loop)
+}
+
+// ====== 绘制 ======
+function draw() {
+  const ctx = game.ctx
+  drawSky(ctx)
+  drawGrid(ctx)
+  drawBlocksAndCitizens(ctx)
+  drawNightOverlay(ctx)
+  drawHUD(ctx)
+  drawActionBar(ctx)
+  drawBubbles(ctx)
+  drawIntroTip(ctx)
+  drawToast(ctx)
+  if (game.modal) drawModal(ctx)
+}
+
+function drawSky(ctx) {
+  // 跟随昼夜变化的天空
+  const phase = dayPhase()
+  // 颜色：黎明粉橙 → 正午蓝 → 黄昏紫橙 → 夜深蓝
+  const palettes = [
+    ['#ffb88c', '#f6d365'], // 0.0 黎明
+    ['#7fbcff', '#cdeaff'], // 0.25 正午
+    ['#ff6e7f', '#bfe9ff'], // 0.5 黄昏
+    ['#0a1226', '#1b2a4a']  // 0.75 深夜
+  ]
+  const idx = Math.floor(phase * 4) % 4
+  const next = (idx + 1) % 4
+  const tt = (phase * 4) - Math.floor(phase * 4)
+  const top = mixColor(palettes[idx][0], palettes[next][0], tt)
+  const bot = mixColor(palettes[idx][1], palettes[next][1], tt)
+  const g = ctx.createLinearGradient(0, 0, 0, screen.height)
+  g.addColorStop(0, top)
+  g.addColorStop(1, bot)
+  ctx.fillStyle = g
+  ctx.fillRect(0, 0, screen.width, screen.height)
+
+  // 夜晚画星星
+  if (isNightTime()) {
+    ctx.fillStyle = 'rgba(255,255,255,0.85)'
+    for (let i = 0; i < 60; i++) {
       const sx = (i * 73) % screen.width
-      const sy = ((i * 131 + this.elapsed * 18) % screen.height)
+      const sy = ((i * 131) % (screen.height * 0.4))
       const sz = (i % 3) + 1
       ctx.fillRect(sx, sy, sz, sz)
     }
-
-    // ground line
-    ctx.fillStyle = 'rgba(255,255,255,0.05)'
-    ctx.fillRect(0, screen.height - 40, screen.width, 40)
-  }
-
-  drawHUD(ctx) {
-    ctx.fillStyle = '#fff'
-    ctx.font = 'bold 22px sans-serif'
-    ctx.textAlign = 'left'
-    ctx.textBaseline = 'top'
-    ctx.fillText(`分数: ${this.score}`, 20, 24)
-
-    ctx.textAlign = 'right'
-    ctx.fillText(`最高: ${this.bestScore}`, screen.width - 20, 24)
-
-    // lives as hearts
-    ctx.textAlign = 'left'
-    for (let i = 0; i < 3; i++) {
-      drawHeart(ctx, 22 + i * 28, 60, 10, i < this.lives ? '#ff4d6d' : 'rgba(255,255,255,0.2)')
-    }
-  }
-
-  drawParticles(ctx) {
-    for (const p of this.particles) {
-      const a = 1 - p.age / p.life
-      ctx.globalAlpha = a
-      ctx.fillStyle = p.color
-      ctx.beginPath()
-      ctx.arc(p.x, p.y, 3, 0, Math.PI * 2)
-      ctx.fill()
-    }
-    ctx.globalAlpha = 1
-  }
-
-  drawButton(ctx, b, label) {
-    ctx.fillStyle = '#ffd54a'
-    roundRect(ctx, b.x, b.y, b.w, b.h, 12)
-    ctx.fill()
-    ctx.fillStyle = '#1b2a4a'
-    ctx.font = 'bold 24px sans-serif'
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    ctx.fillText(label, b.x + b.w / 2, b.y + b.h / 2)
-  }
-
-  drawMenu(ctx) {
-    ctx.fillStyle = '#fff'
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    ctx.font = 'bold 44px sans-serif'
-    ctx.fillText('接金币躲炸弹', screen.width / 2, screen.height / 2 - 80)
-
-    ctx.font = '20px sans-serif'
-    ctx.fillStyle = 'rgba(255,255,255,0.85)'
-    ctx.fillText('滑动屏幕移动篮子', screen.width / 2, screen.height / 2 - 20)
-    ctx.fillText('金币 +1   宝石 +5   炸弹扣血', screen.width / 2, screen.height / 2 + 12)
-
-    this.drawButton(ctx, this.startBtn, '开始游戏')
-
-    ctx.font = '18px sans-serif'
+  } else {
+    // 白天画几朵云
     ctx.fillStyle = 'rgba(255,255,255,0.6)'
-    ctx.fillText(`历史最高: ${this.bestScore}`, screen.width / 2, this.startBtn.y + this.startBtn.h + 36)
-  }
-
-  drawGameOver(ctx) {
-    ctx.fillStyle = 'rgba(0,0,0,0.55)'
-    ctx.fillRect(0, 0, screen.width, screen.height)
-
-    ctx.fillStyle = '#fff'
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    ctx.font = 'bold 52px sans-serif'
-    ctx.fillText('游戏结束', screen.width / 2, screen.height / 2 - 80)
-
-    ctx.font = '26px sans-serif'
-    ctx.fillText(`本次得分: ${this.score}`, screen.width / 2, screen.height / 2 - 20)
-    ctx.fillStyle = '#ffd54a'
-    ctx.fillText(`历史最高: ${this.bestScore}`, screen.width / 2, screen.height / 2 + 16)
-
-    this.drawButton(ctx, this.restartBtn, '再来一局')
-  }
-
-  draw() {
-    const ctx = this.ctx
-    this.drawBackground(ctx)
-
-    if (this.state === STATE_MENU) {
-      this.drawMenu(ctx)
-      return
+    for (let i = 0; i < 4; i++) {
+      const cx = ((i * 137 + game.time * 8) % (screen.width + 100)) - 50
+      const cy = 60 + i * 24
+      drawCloud(ctx, cx, cy, 28 + i * 6)
     }
-
-    for (const it of this.items) it.draw(ctx)
-    this.player.draw(ctx)
-    this.drawParticles(ctx)
-    this.drawHUD(ctx)
-
-    if (this.state === STATE_OVER) this.drawGameOver(ctx)
-  }
-
-  loop(t) {
-    if (!this.lastTime) this.lastTime = t
-    let dt = (t - this.lastTime) / 1000
-    this.lastTime = t
-    if (dt > 0.05) dt = 0.05 // clamp big steps
-    this.update(dt)
-    this.draw()
-    requestAnimationFrame(this.loop)
   }
 }
 
-function drawHeart(ctx, cx, cy, r, color) {
-  ctx.save()
-  ctx.fillStyle = color
+function drawCloud(ctx, x, y, r) {
   ctx.beginPath()
-  ctx.moveTo(cx, cy + r * 0.6)
-  ctx.bezierCurveTo(cx + r * 1.4, cy - r * 0.4, cx + r * 0.6, cy - r * 1.2, cx, cy - r * 0.2)
-  ctx.bezierCurveTo(cx - r * 0.6, cy - r * 1.2, cx - r * 1.4, cy - r * 0.4, cx, cy + r * 0.6)
+  ctx.arc(x, y, r * 0.6, 0, Math.PI * 2)
+  ctx.arc(x + r * 0.5, y - r * 0.2, r * 0.5, 0, Math.PI * 2)
+  ctx.arc(x + r, y, r * 0.55, 0, Math.PI * 2)
+  ctx.arc(x + r * 0.5, y + r * 0.2, r * 0.5, 0, Math.PI * 2)
   ctx.fill()
+}
+
+function drawGrid(ctx) {
+  const g = game.grid
+  // 地基
+  for (let r = 0; r < game.town.rows; r++) {
+    for (let c = 0; c < game.town.cols; c++) {
+      drawGrass(ctx, g.x + c * g.cellSize, g.y + r * g.cellSize, g.cellSize)
+    }
+  }
+  // build/demolish 模式下高亮可放/可拆格
+  if (game.mode === 'build' || game.mode === 'demolish') {
+    for (let r = 0; r < game.town.rows; r++) {
+      for (let c = 0; c < game.town.cols; c++) {
+        const cell = game.town.cell(c, r)
+        const x = g.x + c * g.cellSize, y = g.y + r * g.cellSize
+        if (game.mode === 'build' && !cell) {
+          ctx.fillStyle = 'rgba(255, 213, 74, ' + (0.10 + Math.sin(game.time * 4) * 0.05) + ')'
+          ctx.fillRect(x, y, g.cellSize, g.cellSize)
+        } else if (game.mode === 'demolish' && cell) {
+          ctx.fillStyle = 'rgba(255, 80, 80, ' + (0.18 + Math.sin(game.time * 4) * 0.06) + ')'
+          ctx.fillRect(x, y, g.cellSize, g.cellSize)
+        }
+      }
+    }
+    // 网格线
+    ctx.strokeStyle = 'rgba(255,255,255,0.25)'
+    ctx.lineWidth = 1
+    for (let c = 0; c <= game.town.cols; c++) {
+      ctx.beginPath()
+      ctx.moveTo(g.x + c * g.cellSize, g.y)
+      ctx.lineTo(g.x + c * g.cellSize, g.y + g.h)
+      ctx.stroke()
+    }
+    for (let r = 0; r <= game.town.rows; r++) {
+      ctx.beginPath()
+      ctx.moveTo(g.x, g.y + r * g.cellSize)
+      ctx.lineTo(g.x + g.w, g.y + r * g.cellSize)
+      ctx.stroke()
+    }
+  }
+}
+
+function drawBlocksAndCitizens(ctx) {
+  const g = game.grid
+  // 按行从上到下绘制以保证遮挡顺序
+  for (let r = 0; r < game.town.rows; r++) {
+    for (let c = 0; c < game.town.cols; c++) {
+      const cell = game.town.cell(c, r)
+      if (!cell) continue
+      const x = g.x + c * g.cellSize
+      const y = g.y + r * g.cellSize
+      drawBlock(ctx, cell.type, x, y, g.cellSize, game.time)
+    }
+    // 这一行的居民
+    for (const cz of game.town.citizenList()) {
+      if (cz.row !== r) continue
+      const w = cz._walk
+      if (!w) continue
+      const sx = g.x + w.cx * g.cellSize - g.cellSize * 0.25
+      const sy = g.y + w.cy * g.cellSize - g.cellSize * 0.55
+      drawCitizenSprite(ctx, cz, sx, sy, g.cellSize / 16, game.time)
+    }
+  }
+}
+
+function drawNightOverlay(ctx) {
+  if (!isNightTime()) return
+  ctx.fillStyle = 'rgba(0, 8, 30, 0.35)'
+  ctx.fillRect(0, 0, screen.width, screen.height)
+  // 路灯光晕
+  const g = game.grid
+  ctx.save()
+  ctx.globalCompositeOperation = 'lighter'
+  for (let r = 0; r < game.town.rows; r++) {
+    for (let c = 0; c < game.town.cols; c++) {
+      const cell = game.town.cell(c, r)
+      if (!cell || cell.type !== 'LAMP') continue
+      const cx = g.x + c * g.cellSize + g.cellSize / 2
+      const cy = g.y + r * g.cellSize + g.cellSize * 0.25
+      const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, g.cellSize * 1.5)
+      grad.addColorStop(0, 'rgba(255, 230, 130, 0.55)')
+      grad.addColorStop(1, 'rgba(255, 230, 130, 0)')
+      ctx.fillStyle = grad
+      ctx.beginPath()
+      ctx.arc(cx, cy, g.cellSize * 1.5, 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
   ctx.restore()
 }
 
-function roundRect(ctx, x, y, w, h, r) {
-  ctx.beginPath()
-  ctx.moveTo(x + r, y)
-  ctx.arcTo(x + w, y, x + w, y + h, r)
-  ctx.arcTo(x + w, y + h, x, y + h, r)
-  ctx.arcTo(x, y + h, x, y, r)
-  ctx.arcTo(x, y, x + w, y, r)
-  ctx.closePath()
+function drawHUD(ctx) {
+  // 顶部胶囊：金币、居民数、天数、收益率
+  drawPanel(ctx, 12, 12, screen.width - 24, 70, { fill: 'rgba(15,22,40,0.78)', radius: 18 })
+  const town = game.town
+  const rate = town.earnRate()
+  drawText(ctx, '¥ ' + Math.floor(town.coins), 28, 30, { color: '#ffd54a', size: 24, bold: true })
+  drawText(ctx, '+' + rate.toFixed(2) + '/秒', 28, 58, { color: '#fff7c2', size: 14 })
+
+  drawText(ctx, '居民 ' + town.countHouses(), screen.width / 2, 30, { color: '#fff', size: 18, bold: true, align: 'center' })
+  drawText(ctx, '第 ' + town.day + ' 天', screen.width / 2, 58, { color: 'rgba(255,255,255,0.7)', size: 13, align: 'center' })
+
+  drawText(ctx, isNightTime() ? '夜晚' : '白天', screen.width - 28, 30, { color: '#fff', size: 18, bold: true, align: 'right' })
+  drawText(ctx, '建块 +' + ((Object.values(game.town.inventory).reduce((s, n) => s + n, 0)) | 0), screen.width - 28, 58, { color: 'rgba(255,255,255,0.7)', size: 13, align: 'right' })
 }
 
-new Game()
+function drawActionBar(ctx) {
+  const labelBuild = game.mode === 'build'
+    ? (game.selectedBlock ? `建造 [${BLOCK_TYPES[game.selectedBlock].name}]` : '建造')
+    : '建造'
+  drawButton(ctx, game.buttons.build, labelBuild, {
+    fill: game.mode === 'build' ? '#ffe07a' : '#ffd54a',
+    fontSize: 18
+  })
+  drawButton(ctx, game.buttons.demolish, '拆除', {
+    fill: game.mode === 'demolish' ? '#ff8b8b' : '#ff6e6e',
+    text: '#fff',
+    fontSize: 18
+  })
+  drawButton(ctx, game.buttons.shop, '商店', {
+    fill: '#5cb8ff',
+    text: '#fff',
+    fontSize: 18
+  })
+}
+
+function drawBubbles(ctx) {
+  const g = game.grid
+  for (const b of game.bubbles) {
+    const cz = game.town.citizens[b.citizenId]
+    if (!cz || !cz._walk) continue
+    const sx = g.x + cz._walk.cx * g.cellSize
+    const sy = g.y + cz._walk.cy * g.cellSize - g.cellSize * 0.7
+    drawSpeechBubble(ctx, sx, sy, b.text)
+  }
+}
+
+function drawSpeechBubble(ctx, x, y, text) {
+  ctx.font = '14px sans-serif'
+  const w = ctx.measureText(text).width + 18
+  const h = 24
+  ctx.save()
+  ctx.fillStyle = 'rgba(255,255,255,0.95)'
+  roundRect(ctx, x - w / 2, y - h, w, h, 8)
+  ctx.fill()
+  // tail
+  ctx.beginPath()
+  ctx.moveTo(x - 5, y)
+  ctx.lineTo(x + 5, y)
+  ctx.lineTo(x, y + 6)
+  ctx.closePath()
+  ctx.fill()
+  ctx.fillStyle = '#1b2a4a'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(text, x, y - h / 2)
+  ctx.restore()
+}
+
+function drawToast(ctx) {
+  if (!game.toast) return
+  const w = Math.min(screen.width - 60, 320)
+  const h = 40
+  const x = (screen.width - w) / 2
+  const y = screen.height - 200
+  drawPanel(ctx, x, y, w, h, { fill: 'rgba(20,30,60,0.95)', radius: 12 })
+  drawText(ctx, game.toast.text, screen.width / 2, y + h / 2, {
+    color: '#fff', size: 14, align: 'center', baseline: 'middle'
+  })
+}
+
+function drawIntroTip(ctx) {
+  if (!game.showIntroTip) return
+  if (nowMs() > game.introTipUntil) { game.showIntroTip = false; return }
+  const txt = '👆 点「建造」选方块 → 点空地放置'
+  ctx.font = '14px sans-serif'
+  const w = ctx.measureText(txt).width + 24
+  const x = (screen.width - w) / 2
+  const y = game.buttons.build.y - 36
+  drawPanel(ctx, x, y, w, 28, { fill: 'rgba(255,213,74,0.95)', radius: 14, shadow: false, stroke: null })
+  drawText(ctx, txt, screen.width / 2, y + 14, {
+    color: '#1b2a4a', size: 14, bold: true, align: 'center', baseline: 'middle'
+  })
+}
+
+// ====== 模态绘制 ======
+function drawModal(ctx) {
+  // 半透明遮罩
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'
+  ctx.fillRect(0, 0, screen.width, screen.height)
+
+  if (game.modal === 'shop' || game.modal === 'shop_quick') drawShop(ctx)
+  else if (game.modal === 'citizen') drawCitizenDetail(ctx)
+}
+
+function currentModalPanel() {
+  if (game.modal === 'shop' || game.modal === 'shop_quick') return _shopPanel
+  if (game.modal === 'citizen') return _citizenPanel
+  return null
+}
+function currentModalCloseBtn() {
+  if (game.modal === 'shop' || game.modal === 'shop_quick') return _shopClose
+  if (game.modal === 'citizen') return _citizenClose
+  return null
+}
+function currentShopItems() { return _shopItems }
+function currentCitizenRefreshBtn() { return _citizenRefresh }
+
+let _shopPanel = null
+let _shopClose = null
+let _shopItems = []
+let _citizenPanel = null
+let _citizenClose = null
+let _citizenRefresh = null
+
+function drawShop(ctx) {
+  const ids = Object.keys(BLOCK_TYPES)
+  const cols = 2
+  const cardW = (screen.width - 40 - 20 - 12) / cols  // panel padding 20 + gap 12
+  const cardH = 132
+  const rows = Math.ceil(ids.length / cols)
+  const headerH = 84
+  const footerPad = 16
+  const w = screen.width - 40
+  const h = headerH + rows * cardH + (rows - 1) * 10 + footerPad
+  const x = 20
+  const y = (screen.height - h) / 2
+  _shopPanel = { x, y, w, h }
+  drawPanel(ctx, x, y, w, h, { fill: 'rgba(15,22,40,0.96)', radius: 20 })
+
+  const title = game.modal === 'shop_quick' ? '选择方块来建造' : '商店：购买方块'
+  drawText(ctx, title, x + w / 2, y + 28, { color: '#fff', size: 22, bold: true, align: 'center' })
+  drawText(ctx, `当前金币 ¥ ${Math.floor(game.town.coins)}`, x + w / 2, y + 56, { color: '#ffd54a', size: 14, align: 'center' })
+
+  _shopClose = { x: x + w - 40, y: y + 12, w: 28, h: 28 }
+  drawText(ctx, '✕', _shopClose.x + 14, _shopClose.y + 14, { color: '#fff', size: 22, align: 'center', baseline: 'middle' })
+
+  _shopItems = []
+  ids.forEach((id, i) => {
+    const def = BLOCK_TYPES[id]
+    const col = i % cols
+    const row = Math.floor(i / cols)
+    const ix = x + 20 + col * (cardW + 12)
+    const iy = y + headerH + row * (cardH + 10)
+    drawPanel(ctx, ix, iy, cardW, cardH, { fill: 'rgba(255,255,255,0.06)', radius: 14, shadow: false, stroke: 'rgba(255,255,255,0.12)' })
+
+    drawBlock(ctx, id, ix + 10, iy + 8, 56, game.time)
+    drawText(ctx, def.name, ix + 76, iy + 12, { color: '#fff', size: 18, bold: true })
+    drawText(ctx, def.desc, ix + 76, iy + 38, { color: 'rgba(255,255,255,0.7)', size: 11 })
+    const have = game.town.inventory[id] || 0
+    drawText(ctx, `库存 ${have}`, ix + 76, iy + 58, { color: '#9ad', size: 11 })
+
+    const btn = { x: ix + 10, y: iy + cardH - 38, w: cardW - 20, h: 28 }
+    const canAfford = game.town.coins >= def.cost
+    const label = (game.modal === 'shop_quick') ? `选用 · ¥${def.cost}` : `购买 · ¥${def.cost}`
+    drawButton(ctx, btn, label, {
+      fill: canAfford ? '#ffd54a' : '#666',
+      text: canAfford ? '#1b2a4a' : '#ccc',
+      fontSize: 14, radius: 10
+    })
+    _shopItems.push({ id, btn, rect: { x: ix, y: iy, w: cardW, h: cardH } })
+  })
+}
+
+function drawCitizenDetail(ctx) {
+  const cz = game.town.citizens[game.modalData?.id]
+  if (!cz) { closeModal(); return }
+
+  const w = screen.width - 60
+  const h = 320
+  const x = 30
+  const y = (screen.height - h) / 2
+  _citizenPanel = { x, y, w, h }
+  drawPanel(ctx, x, y, w, h, { fill: 'rgba(15,22,40,0.96)', radius: 20 })
+
+  // 头像
+  drawAvatar(ctx, cz, x + 70, y + 90, 100)
+  drawText(ctx, cz.name, x + 140, y + 60, { color: '#fff', size: 26, bold: true })
+  const p = require_personality_label(cz.personalityId)
+  drawText(ctx, p, x + 140, y + 92, { color: '#ffd54a', size: 14 })
+  drawText(ctx, `Lv. ${cz.level}`, x + 140, y + 116, { color: '#fff', size: 14 })
+
+  // 台词框
+  const quoteY = y + 170
+  drawPanel(ctx, x + 20, quoteY, w - 40, 80, { fill: 'rgba(255,255,255,0.06)', radius: 12, shadow: false })
+  const todayQuote = dailyQuote(cz, daySeed())
+  wrapText(ctx, '"' + todayQuote + '"', x + 32, quoteY + 18, w - 64, 22, { color: '#fff', size: 16 })
+
+  // 关闭按钮
+  _citizenClose = { x: x + w - 40, y: y + 12, w: 28, h: 28 }
+  drawText(ctx, '✕', _citizenClose.x + 14, _citizenClose.y + 14, { color: '#fff', size: 22, align: 'center', baseline: 'middle' })
+  // 换台词按钮
+  _citizenRefresh = { x: x + w - 110, y: y + h - 44, w: 90, h: 32 }
+  drawButton(ctx, _citizenRefresh, '聊聊', { fill: '#5cb8ff', text: '#fff', fontSize: 14, radius: 12 })
+}
+
+function require_personality_label(id) {
+  const map = { CHILL: '佛系 · 稳收益', HAPPY: '阳光 · 高产爱出门', GRUMPY: '傲娇 · 不爱出门', GENIUS: '聪明 · 超高产', LAZY: '咸鱼 · 摆烂派' }
+  return map[id] || ''
+}
+
+// ====== 工具：颜色混合、文字换行 ======
+function mixColor(a, b, t) {
+  const ca = parseHex(a), cb = parseHex(b)
+  const r = Math.round(ca[0] * (1 - t) + cb[0] * t)
+  const g = Math.round(ca[1] * (1 - t) + cb[1] * t)
+  const bl = Math.round(ca[2] * (1 - t) + cb[2] * t)
+  return `rgb(${r},${g},${bl})`
+}
+function parseHex(h) {
+  const s = h.replace('#', '')
+  return [parseInt(s.slice(0, 2), 16), parseInt(s.slice(2, 4), 16), parseInt(s.slice(4, 6), 16)]
+}
+
+function wrapText(ctx, text, x, y, maxWidth, lineHeight, opts) {
+  ctx.fillStyle = opts.color || '#fff'
+  ctx.font = `${opts.size || 14}px sans-serif`
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'top'
+  // 简单按字符换行（中文友好）
+  let line = ''
+  let yy = y
+  for (let i = 0; i < text.length; i++) {
+    const test = line + text[i]
+    if (ctx.measureText(test).width > maxWidth && line) {
+      ctx.fillText(line, x, yy)
+      line = text[i]
+      yy += lineHeight
+    } else {
+      line = test
+    }
+  }
+  if (line) ctx.fillText(line, x, yy)
+}
+
+// ====== Toast / 气泡 ======
+function showToast(text, secs = 2) {
+  game.toast = { text, until: nowMs() + secs * 1000 }
+}
+function addBubble(citizen, text, secs = 3) {
+  game.bubbles = game.bubbles.filter(b => b.citizenId !== citizen.id)
+  game.bubbles.push({ citizenId: citizen.id, text, until: nowMs() + secs * 1000 })
+}
+
+// 当天种子（每分钟换一次，一分钟即一天）
+function daySeed() { return Math.floor(Date.now() / 60000) }
+
+// ====== Go ======
+boot()
