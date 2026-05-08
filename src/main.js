@@ -10,6 +10,7 @@ import { dailyQuote, randomQuote } from './dialog.js'
 import { Town, dayPhase, isNightTime } from './town.js'
 import * as Particles from './particles.js'
 import { ensureTask, bumpMetric, claimTask } from './tasks.js'
+import { spawnVisitor, pickNextVisitorAt, isVisitorExpired, welcomeVisitor } from './visitor.js'
 
 // ====== 主体状态 ======
 const game = {
@@ -56,6 +57,10 @@ function boot() {
   ensureTask(game.taskHolder, currentDaySeed())
   game.task = game.taskHolder.task
 
+  // 串门访客
+  game.visitor = null
+  game.nextVisitorAt = pickNextVisitorAt(Date.now() - 30_000)   // 启动后 30~120 秒内首次
+
   // 计算网格几何
   layout()
 
@@ -81,6 +86,44 @@ function boot() {
 
 function persist() {
   saveState({ town: game.town.toJSON(), taskHolder: game.taskHolder })
+}
+
+function doShare() {
+  const town = game.town
+  const headcount = town.countHouses()
+  const lvlSum = town.citizenList().reduce((s, c) => s + c.level, 0)
+  const title = `我的小镇有 ${headcount} 位居民、累计 Lv${lvlSum}！`
+
+  // 截图（mini-game 主画布）
+  if (wx.canvasToTempFilePath) {
+    wx.canvasToTempFilePath({
+      canvas: game.canvas,
+      x: 0, y: 0, width: screen.width, height: screen.height,
+      destWidth: Math.min(720, screen.width * 2),
+      destHeight: Math.min(1280, screen.height * 2),
+      success: (res) => {
+        if (wx.shareAppMessage) {
+          wx.shareAppMessage({
+            title,
+            imageUrl: res.tempFilePath
+          })
+          showToast('分享面板已唤起', 2)
+        } else {
+          showToast('当前环境不支持分享', 2)
+        }
+      },
+      fail: () => {
+        // 降级：纯文本分享
+        if (wx.shareAppMessage) wx.shareAppMessage({ title })
+        showToast('截图失败，已用文字分享', 2)
+      }
+    })
+  } else if (wx.shareAppMessage) {
+    wx.shareAppMessage({ title })
+    showToast('分享面板已唤起', 2)
+  } else {
+    showToast('当前环境不支持分享', 2)
+  }
 }
 
 function currentDaySeed() {
@@ -129,6 +172,12 @@ function handleTap(x, y) {
     return
   }
 
+  // 分享按钮
+  if (game.buttons.share && pointInRect(x, y, game.buttons.share)) {
+    doShare()
+    return
+  }
+
   // 任务领取按钮
   if (game._taskClaimBtn && pointInRect(x, y, game._taskClaimBtn)) {
     const reward = claimTask(game.task)
@@ -164,6 +213,27 @@ function handleTap(x, y) {
   const cell = screenToCell(x, y)
   if (!cell) return
   const c = cell.c, r = cell.r
+
+  // 优先：点中访客 → 挽留
+  if (game.visitor && game.visitor._walk) {
+    const g = game.grid
+    const vx = g.x + game.visitor._walk.cx * g.cellSize
+    const vy = g.y + game.visitor._walk.cy * g.cellSize
+    const dist = Math.hypot(x - vx, y - vy)
+    if (dist < g.cellSize * 0.7) {
+      const reward = welcomeVisitor(game.visitor)
+      game.town.coins += reward.coins
+      // 给所有居民 +5 心情
+      for (const cz of game.town.citizenList()) cz.mood = Math.min(100, cz.mood + 5)
+      Particles.spawn(vx, vy, { count: 22, color: '#5ce1ff', speed: 130, spread: Math.PI * 2, life: 0.8 })
+      Particles.spawnText(vx, vy - 14, `+${reward.coins} ¥`, '#ffd54a')
+      showToast(reward.note + ` +${reward.coins} ¥`, 4)
+      game.visitor = null
+      game.nextVisitorAt = pickNextVisitorAt(nowMs())
+      persist()
+      return
+    }
+  }
 
   if (game.mode === 'demolish') {
     const cur = game.town.cell(c, r)
@@ -293,6 +363,26 @@ function cellCenterPx(c, r) {
   return { x: g.x + c * g.cellSize + g.cellSize / 2, y: g.y + r * g.cellSize + g.cellSize / 2 }
 }
 
+function updateVisitor(dt) {
+  const t = nowMs()
+  // 当前没访客 + 时间到了 → 召唤一个
+  if (!game.visitor && t >= game.nextVisitorAt) {
+    game.visitor = spawnVisitor(game.town, game.time)
+    showToast(`${game.visitor.visitorOrigin} 的「${game.visitor.name}」来你镇子串门啦！点击挽留 ❤️`, 4)
+    const px = cellCenterPx(game.visitor.col, game.visitor.row)
+    Particles.spawn(px.x, px.y, { count: 16, color: '#5ce1ff', speed: 90, spread: Math.PI * 2, life: 0.7 })
+  }
+  // 访客超时未挽留 → 飘走
+  if (game.visitor && isVisitorExpired(game.visitor, t)) {
+    showToast(`${game.visitor.name} 没等到回应，回去了…`, 2)
+    game.visitor = null
+    game.nextVisitorAt = pickNextVisitorAt(t)
+  }
+  if (game.visitor) {
+    updateCitizenWalk(game.visitor, dt, game.town, game.time)
+  }
+}
+
 // ====== 主循环 ======
 function loop(t) {
   const dt = Math.min(0.05, (t - game.lastT) / 1000)
@@ -324,6 +414,7 @@ function loop(t) {
   }
 
   Particles.update(dt)
+  updateVisitor(dt)
 
   // 清理过期 toast / 气泡
   const ts = nowMs()
@@ -463,6 +554,10 @@ function drawBlocksAndCitizens(ctx) {
       drawCitizenSprite(ctx, cz, sx, sy, g.cellSize / 16, game.time)
       drawMoodBar(ctx, cz, g.x + w.cx * g.cellSize, sy - 6)
     }
+    // 串门访客
+    if (game.visitor && Math.floor(game.visitor._walk?.cy ?? game.visitor.row) === r) {
+      drawVisitor(ctx)
+    }
   }
 }
 
@@ -503,8 +598,19 @@ function drawHUD(ctx) {
   drawText(ctx, '居民 ' + town.countHouses(), screen.width / 2, 30, { color: '#fff', size: 18, bold: true, align: 'center' })
   drawText(ctx, '第 ' + town.day + ' 天', screen.width / 2, 58, { color: 'rgba(255,255,255,0.7)', size: 13, align: 'center' })
 
-  drawText(ctx, isNightTime() ? '夜晚' : '白天', screen.width - 28, 30, { color: '#fff', size: 18, bold: true, align: 'right' })
-  drawText(ctx, '建块 +' + ((Object.values(game.town.inventory).reduce((s, n) => s + n, 0)) | 0), screen.width - 28, 58, { color: 'rgba(255,255,255,0.7)', size: 13, align: 'right' })
+  drawText(ctx, isNightTime() ? '夜晚' : '白天', screen.width - 80, 30, { color: '#fff', size: 18, bold: true, align: 'right' })
+  drawText(ctx, '建块 +' + ((Object.values(game.town.inventory).reduce((s, n) => s + n, 0)) | 0), screen.width - 80, 58, { color: 'rgba(255,255,255,0.7)', size: 13, align: 'right' })
+
+  // 分享按钮（圆形）
+  const sx = screen.width - 50, sy = 47, sr = 22
+  game.buttons.share = { x: sx - sr, y: sy - sr, w: sr * 2, h: sr * 2 }
+  ctx.save()
+  ctx.shadowColor = 'rgba(0,0,0,0.4)'
+  ctx.shadowBlur = 6
+  ctx.fillStyle = '#5ce1ff'
+  ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill()
+  ctx.restore()
+  drawText(ctx, '↗', sx, sy, { color: '#1b2a4a', size: 22, bold: true, align: 'center', baseline: 'middle' })
 }
 
 function drawActionBar(ctx) {
@@ -524,6 +630,38 @@ function drawActionBar(ctx) {
     fill: '#5cb8ff',
     text: '#fff',
     fontSize: 18
+  })
+}
+
+function drawVisitor(ctx) {
+  const v = game.visitor
+  if (!v || !v._walk) return
+  const g = game.grid
+  const sx = g.x + v._walk.cx * g.cellSize - g.cellSize * 0.25
+  const sy = g.y + v._walk.cy * g.cellSize - g.cellSize * 0.55
+  // 蓝色光环
+  const cx = g.x + v._walk.cx * g.cellSize
+  const cy = g.y + v._walk.cy * g.cellSize - g.cellSize * 0.15
+  const pulse = 0.9 + Math.sin(game.time * 4) * 0.1
+  const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, g.cellSize * 0.9 * pulse)
+  grad.addColorStop(0, 'rgba(92, 225, 255, 0.6)')
+  grad.addColorStop(1, 'rgba(92, 225, 255, 0)')
+  ctx.fillStyle = grad
+  ctx.beginPath(); ctx.arc(cx, cy, g.cellSize * 0.9 * pulse, 0, Math.PI * 2); ctx.fill()
+
+  drawCitizenSprite(ctx, v, sx, sy, g.cellSize / 16, game.time)
+
+  // 头顶心形
+  ctx.fillStyle = '#ff6e9c'
+  ctx.font = 'bold 16px sans-serif'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText('❤', cx, sy - 8 + Math.sin(game.time * 5) * 2)
+
+  // 倒计时
+  const left = Math.max(0, Math.floor((v.expiresAt - nowMs()) / 1000))
+  drawText(ctx, `${left}s`, cx, sy + g.cellSize * 0.95, {
+    color: '#fff', size: 11, bold: true, align: 'center', baseline: 'top', shadow: true
   })
 }
 

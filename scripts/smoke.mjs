@@ -19,6 +19,7 @@ const { genCitizen, getPersonality, tickCitizen, greetCitizen, xpToNextLevel } =
 const { dailyQuote, randomQuote } = await import('../src/dialog.js')
 const { BLOCK_TYPES } = await import('../src/blocks.js')
 const { ensureTask, bumpMetric, claimTask, pickDailyTask } = await import('../src/tasks.js')
+const { spawnVisitor, isVisitorExpired, welcomeVisitor, pickNextVisitorAt } = await import('../src/visitor.js')
 
 let pass = 0, fail = 0
 function assert(cond, msg) {
@@ -29,9 +30,11 @@ function assert(cond, msg) {
 console.log('--- Town ---')
 const town = new Town()
 town.bootstrap()
-assert(town.coins === 120, 'bootstrap 给 120 金币')
-assert(town.citizenList().length === 1, '出生镇有 1 位居民（村长）')
-assert(town.countHouses() === 1, '初始有 1 座房子')
+assert(town.coins === 150, 'bootstrap 给 150 金币')
+assert(town.citizenList().length === 2, '出生镇有 2 位居民（村长 + 老王）')
+assert(town.countHouses() === 2, '初始有 2 座房子')
+assert(town.citizenList().some(c => c.name === '村长'), '有村长')
+assert(town.citizenList().some(c => c.name === '老王'), '有老王邻居')
 
 const before = town.coins
 const r = town.place(0, 0, 'TREE')
@@ -45,7 +48,7 @@ const beforeHouse = town.coins
 const r3 = town.place(7, 9, 'HOUSE')
 assert(r3.ok === true && r3.citizen, '放置 HOUSE 自动生成居民')
 assert(town.coins === beforeHouse - 50, '放置 HOUSE 扣 50 金币')
-assert(town.citizenList().length === 2, '居民数变 2')
+assert(town.citizenList().length === 3, '居民数变 3（村长 + 老王 + 新居民）')
 
 const beforeRemove = town.coins
 const rm = town.remove(0, 0)
@@ -129,6 +132,18 @@ assert(done === true, '达成目标返回 true')
 const reward = claimTask(tk)
 assert(reward > 0, '可以领取奖励 +' + reward)
 assert(claimTask(tk) === 0, '不能重复领取')
+
+console.log('--- Visitor ---')
+const visitor = spawnVisitor(town, 0)
+assert(visitor.visitorOrigin && visitor.name, '访客有出处和名字: ' + visitor.visitorOrigin + '/' + visitor.name)
+assert(visitor.expiresAt > Date.now(), '访客有过期时间')
+assert(!isVisitorExpired(visitor, Date.now()), '当下未过期')
+assert(isVisitorExpired(visitor, Date.now() + 60_000), '60 秒后过期')
+const wr = welcomeVisitor(visitor)
+assert(wr.coins > 0, '挽留有金币奖励: ' + wr.coins)
+assert(typeof wr.note === 'string' && wr.note.length > 0, '有明信片文案')
+const next = pickNextVisitorAt(Date.now())
+assert(next > Date.now() + 60_000 - 1, '下次访客至少在 60 秒后')
 
 console.log('--- Serialize roundtrip ---')
 const json = JSON.stringify(town.toJSON())

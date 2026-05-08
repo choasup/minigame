@@ -76,20 +76,45 @@ export class Town {
 
   // === 出生镇（首次启动） ===
   bootstrap() {
-    this.coins = 120
-    // 在中央放一个起始小屋 + 居民"村长"
-    const c = Math.floor(this.cols / 2) - 1
-    const r = Math.floor(this.rows / 2)
+    this.coins = 150
+
+    // 1) 中心：村长的小屋
+    const cx = Math.floor(this.cols / 2) - 1
+    const cy = Math.floor(this.rows / 2)
+    this._placeHouseWithCitizen(cx, cy, '村长', 'CHILL', 'founder-' + Date.now())
+
+    // 2) 旁边再放一个邻居（不同性格，让玩家立刻看到差异）
+    if (cx + 2 < this.cols) {
+      this._placeHouseWithCitizen(cx + 2, cy, '老王', 'HAPPY', 'neighbor-' + Date.now())
+    }
+
+    // 3) 撒一些装饰让首屏不空旷
+    const decorations = [
+      { c: cx - 1, r: cy - 1, type: 'TREE' },
+      { c: cx + 1, r: cy + 1, type: 'GARDEN' },
+      { c: cx + 1, r: cy - 1, type: 'LAMP' },
+      { c: cx - 1, r: cy + 1, type: 'TREE' },
+      { c: cx, r: cy + 1, type: 'ROAD' },
+      { c: cx + 1, r: cy, type: 'ROAD' }
+    ]
+    for (const d of decorations) {
+      if (this.inBounds(d.c, d.r) && !this.cell(d.c, d.r)) {
+        this._placeRaw(d.c, d.r, d.type)
+      }
+    }
+  }
+
+  _placeHouseWithCitizen(c, r, name, personalityId, seedKey) {
+    if (!this.inBounds(c, r) || this.cell(c, r)) return
     this._placeRaw(c, r, 'HOUSE')
     const cell = this.cells[r][c]
-    const cz = genCitizen('founder-' + Date.now())
-    cz.name = '村长'
-    cz.personalityId = 'CHILL'
+    const cz = genCitizen(seedKey)
+    if (name) cz.name = name
+    if (personalityId) cz.personalityId = personalityId
     cz.col = c; cz.row = r
     this.citizens[cz.id] = cz
     cell.citizenId = cz.id
-    // 装一棵示范小树
-    if (c + 1 < this.cols) this._placeRaw(c + 1, r, 'TREE')
+    return cz
   }
 
   // === 操作 ===
